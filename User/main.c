@@ -1,11 +1,18 @@
 /**
- * 按键控制板载 RGB 灯与蜂鸣器（野火「指南者」STM32F103VET6）
+ * 按键中断控制板载 RGB 灯与蜂鸣器（野火「指南者」STM32F103VET6）
  *
  * 原理图连接：
- *   K1 / KEY1 -> PA0，按下接 3V3（高电平有效），板载 4.7K 下拉 + 104 电容消抖
- *   K2 / KEY2 -> PC13，按下接 3V3（高电平有效），板载 4.7K 下拉 + 104 电容消抖
+ *   K1 / KEY1 -> PA0  -> EXTI Line0 ，按下接 3V3（高电平），上升沿触发中断
+ *   K2 / KEY2 -> PC13 -> EXTI Line13，按下接 3V3（高电平），上升沿触发中断
  *   RGB 灯共阳极：PB5(红) / PB0(绿) / PB1(蓝)，低电平点亮
  *   蜂鸣器：PA8 经三极管驱动，高电平响、低电平静音
+ *
+ * 中断机制说明：
+ *   1) GPIO 浮空输入（板载 4.7K 下拉 + 104 电容已做硬件消抖）
+ *   2) EXTI 线与 PA0 / PC13 绑定，上升沿触发（按下的瞬间）
+ *   3) ISR 只置事件标志，真正的动作放到主循环执行（中断里不延时、不阻塞）
+ *   4) 本工程未把 stm32f10x_it.c 加入编译，也未编译 stm32f10x_exti.c，
+ *      所以 ISR 直接写在 main.c，EXTI 寄存器直接配置，无需改动工程结构
  *
  * 功能：K1 按一下灯亮、再按一下灯灭；K2 按一下蜂鸣器响、再按一下静音。
  */
@@ -14,22 +21,36 @@
 #include "bsp_beep.h"
 #include "bsp_delay.h"
 
-#define KEY1_PORT        GPIOA
-#define KEY1_PIN         GPIO_Pin_0
-#define KEY1_CLK         RCC_APB2Periph_GPIOA
-#define KEY2_PORT        GPIOC
-#define KEY2_PIN         GPIO_Pin_13
-#define KEY2_CLK         RCC_APB2Periph_GPIOC
+/* ---------- 硬件连接定义 ---------- */
+#define KEY1_PORT         GPIOA
+#define KEY1_PIN          GPIO_Pin_0
+#define KEY1_CLK          RCC_APB2Periph_GPIOA
+#define KEY1_EXTI_LINE    EXTI_Line0
+#define KEY1_IRQ_CHANNEL  EXTI0_IRQn
 
-#define KEY_DEBOUNCE_MS  20U
+#define KEY2_PORT         GPIOC
+#define KEY2_PIN          GPIO_Pin_13
+#define KEY2_CLK          RCC_APB2Periph_GPIOC
+#define KEY2_EXTI_LINE    EXTI_Line13
+#define KEY2_IRQ_CHANNEL  EXTI15_10_IRQn
 
-static void KEY_Init(void)
+#define KEY_ON            Bit_SET
+#define KEY_DEBOUNCE_MS   20U
+
+/* 中断事件标志：ISR 置 1，主循环清零并处理（volatile 防止被优化掉） */
+static volatile uint8_t s_key1_event = 0u;
+static volatile uint8_t s_key2_event = 0u;
+
+/* ---------- 按键 GPIO + EXTI + NVIC 初始化 ---------- */
+static void KEY_EXTI_Init(void)
 {
     GPIO_InitTypeDef gpio;
+    NVIC_InitTypeDef nvic;
 
-    RCC_APB2PeriphClockCmd(KEY1_CLK | KEY2_CLK, ENABLE);
+    /* PA0 / PC13 / AFIO 时钟：AFIO 用于把 GPIO 引脚映射到 EXTI 线 */
+    RCC_APB2PeriphClockCmd(KEY1_CLK | KEY2_CLK | RCC_APB2Periph_AFIO, ENABLE);
 
-    /* 板载已有 4.7K 下拉电阻，按键按下为高电平，配置为浮空输入 */
+    /* 浮空输入：板载 4.7K 下拉，未按下为低，按下接 3V3 变高 */
     gpio.GPIO_Mode  = GPIO_Mode_IN_FLOATING;
     gpio.GPIO_Speed = GPIO_Speed_50MHz;
 
@@ -38,67 +59,105 @@ static void KEY_Init(void)
 
     gpio.GPIO_Pin = KEY2_PIN;
     GPIO_Init(KEY2_PORT, &gpio);
+
+    /* EXTI0 <- PA0，EXTI13 <- PC13（该函数在 stm32f10x_gpio.c 中实现） */
+    GPIO_EXTILineConfig(GPIO_PortSourceGPIOA, GPIO_PinSource0);
+    GPIO_EXTILineConfig(GPIO_PortSourceGPIOC, GPIO_PinSource13);
+
+    /* EXTI 寄存器：上升沿触发 + 使能中断
+       工程未编译 stm32f10x_exti.c，故直接写寄存器（等效 EXTI_Init） */
+    EXTI->IMR  |=  (KEY1_EXTI_LINE | KEY2_EXTI_LINE);   /* 使能中断线 */
+    EXTI->RTSR |=  (KEY1_EXTI_LINE | KEY2_EXTI_LINE);   /* 上升沿触发：按下瞬间 */
+    EXTI->FTSR &= ~(KEY1_EXTI_LINE | KEY2_EXTI_LINE);   /* 不用下降沿 */
+
+    EXTI->PR = (KEY1_EXTI_LINE | KEY2_EXTI_LINE);       /* 清上电残留挂起位 */
+
+    /* NVIC：使能 EXTI0 和 EXTI15_10 两个中断向量 */
+    NVIC_PriorityGroupConfig(NVIC_PriorityGroup_2);
+
+    nvic.NVIC_IRQChannel                   = KEY1_IRQ_CHANNEL;
+    nvic.NVIC_IRQChannelPreemptionPriority = 0x01;
+    nvic.NVIC_IRQChannelSubPriority        = 0x01;
+    nvic.NVIC_IRQChannelCmd                = ENABLE;
+    NVIC_Init(&nvic);
+
+    nvic.NVIC_IRQChannel                   = KEY2_IRQ_CHANNEL;
+    NVIC_Init(&nvic);                       /* 其余参数沿用，优先级相同 */
 }
 
-/* 返回 1 表示检测到一次新的按下（低->高的上升沿），state 保存该键的当前稳定电平 */
-static uint8_t KEY_Pressed(GPIO_TypeDef* port, uint16_t pin, uint8_t *state)
+/* ---------- 中断服务函数：只置标志，不做耗时操作 ---------- */
+
+/* K1：PA0 -> EXTI Line0 */
+void EXTI0_IRQHandler(void)
 {
-    uint8_t level;
-
-    if (GPIO_ReadInputDataBit(port, pin) == Bit_SET)
-        level = 1u;
-    else
-        level = 0u;
-
-    if (level == *state)
-        return 0u;
-
-    Delay_ms(KEY_DEBOUNCE_MS);   /* 软件消抖 */
-
-    if (GPIO_ReadInputDataBit(port, pin) == Bit_SET)
-        level = 1u;
-    else
-        level = 0u;
-
-    if (level == *state)
-        return 0u;               /* 只是抖动，忽略 */
-
-    *state = level;
-    return (level == 1u) ? 1u : 0u;   /* 只在按下时触发，松开不触发 */
+    if ((EXTI->PR & KEY1_EXTI_LINE) != 0u)
+    {
+        EXTI->PR = KEY1_EXTI_LINE;   /* 写 1 清除挂起标志 */
+        s_key1_event = 1u;
+    }
 }
 
+/* K2：PC13 -> EXTI Line13，与 EXTI10~15 共用中断向量 */
+void EXTI15_10_IRQHandler(void)
+{
+    if ((EXTI->PR & KEY2_EXTI_LINE) != 0u)
+    {
+        EXTI->PR = KEY2_EXTI_LINE;
+        s_key2_event = 1u;
+    }
+}
+
+/* ---------- 主程序 ---------- */
 int main(void)
 {
-    uint8_t key1_state = 0u;
-    uint8_t key2_state = 0u;
-    uint8_t led_on = 0u;
+    uint8_t led_on  = 0u;
     uint8_t beep_on = 0u;
 
-    KEY_Init();
+    KEY_EXTI_Init();
     RGB_Init();
     BEEP_Init();
 
     while (1)
     {
-        if (KEY_Pressed(KEY1_PORT, KEY1_PIN, &key1_state))
+        /* K1：切换 RGB 灯亮灭 */
+        if (s_key1_event)
         {
-            led_on = (uint8_t)!led_on;
+            s_key1_event = 0u;
+            Delay_ms(KEY_DEBOUNCE_MS);   /* 中断触发后软件消抖 */
 
-            /* 共阳极低电平点亮：全亮为白光；若只要红灯，改成 RGB_SetColor(255, 0, 0) */
-            if (led_on)
-                RGB_SetColor(255u, 255u, 255u);
-            else
-                RGB_SetColor(0u, 0u, 0u);
+            if (GPIO_ReadInputDataBit(KEY1_PORT, KEY1_PIN) == KEY_ON)
+            {
+                led_on = (uint8_t)!led_on;
+
+                /* 共阳极低电平点亮：全亮为白光；只亮红灯可改成 RGB_SetColor(255,0,0) */
+                RGB_SetColor(led_on ? 255u : 0u,
+                             led_on ? 255u : 0u,
+                             led_on ? 255u : 0u);
+            }
+
+            /* 丢弃消抖窗口内因抖动新置的标志，避免一次按键翻转多次 */
+            EXTI->PR = KEY1_EXTI_LINE;
+            s_key1_event = 0u;
         }
 
-        if (KEY_Pressed(KEY2_PORT, KEY2_PIN, &key2_state))
+        /* K2：切换蜂鸣器响 / 停 */
+        if (s_key2_event)
         {
-            beep_on = (uint8_t)!beep_on;
+            s_key2_event = 0u;
+            Delay_ms(KEY_DEBOUNCE_MS);
 
-            if (beep_on)
-                BEEP_On();
-            else
-                BEEP_Off();
+            if (GPIO_ReadInputDataBit(KEY2_PORT, KEY2_PIN) == KEY_ON)
+            {
+                beep_on = (uint8_t)!beep_on;
+
+                if (beep_on)
+                    BEEP_On();
+                else
+                    BEEP_Off();
+            }
+
+            EXTI->PR = KEY2_EXTI_LINE;
+            s_key2_event = 0u;
         }
     }
 }
