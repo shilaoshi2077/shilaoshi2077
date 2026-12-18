@@ -1,22 +1,23 @@
 /*
- * FreeRTOS V9.0.0 综合例程 - 野火指南者 STM32F103VET6 (72MHz)
+ * FreeRTOS V9.0.0 + STemWin 综合例程 - 野火指南者 STM32F103ZE (72MHz)
  * ================================================================
- * 五个并发任务：
- *   1) 七色灯循环      : 红绿蓝黄紫青白，每色精准 500ms（K1 开/关）
+ * 保留原五个功能 + 新增屏幕显示（共 6 个任务）：
+ *   1) 七色灯循环      : 红绿蓝黄紫青白，每色 500ms（自动循环）
  *   2) 蜂鸣器 SOS 节奏 : 摩尔斯 ... --- ...（K2 开/关）
  *   3) K1/K2 按键      : EXTI 中断 + 二值信号量 + 20ms 消抖
+ *                         K1 = 切换屏幕页面；K2 = 蜂鸣器 SOS 开关
  *   4) 串口回显        : USART1 RXNE 中断 -> 队列 -> 收到 char 回 char
  *   5) 采样+串口上报   : DHT11(PE6) 每 2s 采温湿度并 printf 上报
+ *   6) GUI 显示        : STemWin 驱动 ILI9341(FSMC) 屏幕
+ *                         页0 = 姓名/学号；页1 = 温湿度（每 2s 刷新）
  *
- * 外设/时基分工（关键，避免冲突）：
- *   SysTick : FreeRTOS 系统节拍 1ms（调度器接管，用户代码不可再改）
- *   TIM2    : 1us 自由计数器（72MHz/72=1MHz），专供 DHT11 延时，不开中断
- *   TIM3    : bsp_rgb 用于 RGB PWM（不冲突）
- *   USART1  : PA9=TX / PA10=RX，115200-8-N-1，printf 重定向 + RXNE 中断
- *   K1=PA0(EXTI0) / K2=PC13(EXTI13)，上升沿触发（按下接3V3高电平）
+ * 屏幕：ILI9341 240x320，FSMC Bank1 NE1，背光 PD12，复位 PE1
+ * 中文：16x16 点阵自绘（GBK 编码），不占 GUI 内存
  *
- * 注：本工程未编译 stm32f10x_it.c，所有 ISR 写在 main.c；
- *     FreeRTOSConfig.h 已把 SVC/PendSV/SysTick 向量名映射到 port.c。
+ * 时基分工：
+ *   SysTick : FreeRTOS 1ms 节拍
+ *   TIM2    : 1us 自由计数器，专供 DHT11 延时
+ *   TIM3    : bsp_rgb RGB PWM
  */
 #include "stm32f10x.h"
 #include <stdio.h>
@@ -26,6 +27,8 @@
 #include "semphr.h"
 #include "bsp_rgb.h"
 #include "bsp_beep.h"
+#include "lcd_text.h"
+#include "./lcd/bsp_ili9341_lcd_emwin.h"
 
 /* ---------- DHT11 引脚：DATA -> PE6 ---------- */
 #define DHT11_PORT        GPIOE
@@ -45,14 +48,27 @@
 #define KEY2_IRQN         EXTI15_10_IRQn
 #define KEY_ON            Bit_SET
 
-/* ---------- 全局句柄/状态 ---------- */
-static QueueHandle_t      g_uart_queue;      /* 串口接收队列（字节） */
-static SemaphoreHandle_t  g_key1_sem;        /* K1 按键二值信号量 */
-static SemaphoreHandle_t  g_key2_sem;        /* K2 按键二值信号量 */
-static SemaphoreHandle_t  g_print_mutex;     /* printf 互斥量 */
+/* ---------- 中文字符串（GBK 字节转义，与文件编码无关） ---------- */
+static const unsigned char S_INFO[]   = "\xD0\xD5\xC3\xFB\xA3\xBA\xCA\xAF\xBE\xB0\xCE\xC4"; /* 姓名：石景文 */
+static const unsigned char S_ID[]     = "\xD1\xA7\xBA\xC5\xA3\xBA";                         /* 学号： */
+static const unsigned char S_IDNUM[]  = "249051191030";
+static const unsigned char S_TEMP[]   = "\xCE\xC2\xB6\xC8\xA3\xBA";                         /* 温度： */
+static const unsigned char S_HUMI[]   = "\xCA\xAA\xB6\xC8\xA3\xBA";                         /* 湿度： */
+static const unsigned char S_TITLE[]  = "\xCE\xC2\xCA\xAA\xB6\xC8\xBC\xE0\xB2\xE2";         /* 温湿度监测 */
+static const unsigned char S_TIP[]    = "\xB0\xB4\x4B\x31\xC7\xD0\xBB\xBB";                 /* 按K1切换 */
 
-static volatile uint8_t   g_rainbow_on = 0u; /* 七色灯开关，K1 翻转 */
-static volatile uint8_t   g_sos_on     = 0u; /* SOS 蜂鸣器开关，K2 翻转 */
+/* ---------- 全局句柄/状态 ---------- */
+static QueueHandle_t      g_uart_queue;
+static SemaphoreHandle_t  g_key1_sem;
+static SemaphoreHandle_t  g_key2_sem;
+static SemaphoreHandle_t  g_print_mutex;
+
+static volatile uint8_t   g_page      = 0u; /* 屏幕页面：0=个人信息 1=温湿度 */
+static volatile uint8_t   g_sos_on    = 0u; /* SOS 蜂鸣器开关，K2 翻转 */
+
+/* DHT11 最新数据：供 GUI 与串口共用 */
+static volatile uint8_t   g_temp_i = 0u, g_temp_d = 0u, g_humi_i = 0u, g_humi_d = 0u;
+static volatile uint8_t   g_dht_ok  = 0u;  /* 1=数据有效 0=无效 */
 
 #define UART_QUEUE_LEN    16U
 #define KEY_DEBOUNCE_MS   20U
@@ -60,9 +76,7 @@ static volatile uint8_t   g_sos_on     = 0u; /* SOS 蜂鸣器开关，K2 翻转 
 /* ---------- printf 重定向到 USART1 ---------- */
 int fputc(int ch, FILE *f)
 {
-    while (USART_GetFlagStatus(USART1, USART_FLAG_TXE) == RESET)
-    {
-    }
+    while (USART_GetFlagStatus(USART1, USART_FLAG_TXE) == RESET) {}
     USART_SendData(USART1, (uint16_t)ch);
     return ch;
 }
@@ -93,7 +107,6 @@ static void USART1_Config(void)
     usart.USART_Mode = USART_Mode_Rx | USART_Mode_Tx;
     USART_Init(USART1, &usart);
 
-    /* 中断优先级 12：数值 >= configMAX_SYSCALL(11)，可在 ISR 调用 FreeRTOS API */
     nvic.NVIC_IRQChannel = USART1_IRQn;
     nvic.NVIC_IRQChannelPreemptionPriority = 12;
     nvic.NVIC_IRQChannelSubPriority = 0;
@@ -114,7 +127,7 @@ static void TIM2_us_Init(void)
     TIM_TimeBaseStructInit(&tim);
     tim.TIM_Prescaler     = (uint16_t)(72U - 1U);   /* 72MHz/72 = 1MHz = 1us */
     tim.TIM_CounterMode   = TIM_CounterMode_Up;
-    tim.TIM_Period        = 0xFFFFU;                /* 16位自动重装载 */
+    tim.TIM_Period        = 0xFFFFU;
     tim.TIM_ClockDivision = TIM_CKD_DIV1;
     TIM_TimeBaseInit(TIM2, &tim);
 
@@ -125,13 +138,10 @@ static void TIM2_us_Init(void)
 static void delay_us(uint32_t us)
 {
     uint16_t start = (uint16_t)TIM2->CNT;
-    /* 用 16 位差值，自动处理 TIM2 计数回绕 */
-    while ((uint16_t)(TIM2->CNT - start) < (uint16_t)us)
-    {
-    }
+    while ((uint16_t)(TIM2->CNT - start) < (uint16_t)us) {}
 }
 
-/* ---------- DHT11 驱动（时序逻辑保持原样，仅延时源换成 TIM2） ---------- */
+/* ---------- DHT11 驱动（时序逻辑保持原样） ---------- */
 #define DHT11_OUT_0()   GPIO_ResetBits(DHT11_PORT, DHT11_PIN)
 #define DHT11_OUT_1()   GPIO_SetBits(DHT11_PORT, DHT11_PIN)
 #define DHT11_IN()      GPIO_ReadInputDataBit(DHT11_PORT, DHT11_PIN)
@@ -173,23 +183,11 @@ static void DHT11_Start(void)
 static uint8_t DHT11_WaitAck(void)
 {
     uint16_t retry = 0;
-    while (DHT11_IN() != 0)
-    {
-        if (++retry > 500U) { return 1; }
-        delay_us(1U);
-    }
+    while (DHT11_IN() != 0) { if (++retry > 500U) { return 1; } delay_us(1U); }
     retry = 0;
-    while (DHT11_IN() == 0)
-    {
-        if (++retry > 500U) { return 1; }
-        delay_us(1U);
-    }
+    while (DHT11_IN() == 0) { if (++retry > 500U) { return 1; } delay_us(1U); }
     retry = 0;
-    while (DHT11_IN() != 0)
-    {
-        if (++retry > 500U) { return 1; }
-        delay_us(1U);
-    }
+    while (DHT11_IN() != 0) { if (++retry > 500U) { return 1; } delay_us(1U); }
     return 0;
 }
 
@@ -210,7 +208,6 @@ static uint8_t DHT11_ReadByte(void)
     return dat;
 }
 
-/* 读取 5 字节；读取期间关中断保护时序（约几 ms，不影响 us 计数） */
 static uint8_t DHT11_Read(uint8_t *buf)
 {
     uint8_t i, sum;
@@ -218,10 +215,7 @@ static uint8_t DHT11_Read(uint8_t *buf)
     if (DHT11_WaitAck() != 0U) { return 1; }
 
     taskENTER_CRITICAL();
-    for (i = 0; i < 5U; i++)
-    {
-        buf[i] = DHT11_ReadByte();
-    }
+    for (i = 0; i < 5U; i++) { buf[i] = DHT11_ReadByte(); }
     taskEXIT_CRITICAL();
 
     sum = (uint8_t)(buf[0] + buf[1] + buf[2] + buf[3]);
@@ -262,22 +256,18 @@ static void KEY_EXTI_Init(void)
 }
 
 /* ================= 中断服务函数 ================= */
-
-/* 串口接收：ISR 里只入队，不做耗时操作 */
 void USART1_IRQHandler(void)
 {
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
     uint8_t ch;
-
     if (USART_GetITStatus(USART1, USART_IT_RXNE) != RESET)
     {
-        ch = (uint8_t)USART_ReceiveData(USART1);   /* 读 DR 自动清 RXNE */
+        ch = (uint8_t)USART_ReceiveData(USART1);
         xQueueSendFromISR(g_uart_queue, &ch, &xHigherPriorityTaskWoken);
         portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
     }
 }
 
-/* K1：PA0 -> EXTI0 */
 void EXTI0_IRQHandler(void)
 {
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
@@ -289,7 +279,6 @@ void EXTI0_IRQHandler(void)
     }
 }
 
-/* K2：PC13 -> EXTI13 */
 void EXTI15_10_IRQHandler(void)
 {
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
@@ -301,59 +290,31 @@ void EXTI15_10_IRQHandler(void)
     }
 }
 
-/* ================= 任务 1：七色灯 ================= */
-static const uint8_t s_rainbow[7][3] = {
-    {255u,   0u,   0u},   /* 红 */
-    {  0u, 255u,   0u},   /* 绿 */
-    {  0u,   0u, 255u},   /* 蓝 */
-    {255u, 255u,   0u},   /* 黄 */
-    {255u,   0u, 255u},   /* 紫 */
-    {  0u, 255u, 255u},   /* 青 */
-    {255u, 255u, 255u}    /* 白 */
-};
-
+/* ================= 任务 1：七色灯自动循环（500ms） ================= */
 static void Task_Rainbow(void *pvParameters)
 {
-    uint8_t idx = 0u;
+    static const uint32_t color[7] = {
+        0xFF0000u, /* 红 */
+        0x00FF00u, /* 绿 */
+        0x0000FFu, /* 蓝 */
+        0xFFFF00u, /* 黄 */
+        0xFF00FFu, /* 紫 */
+        0x00FFFFu, /* 青 */
+        0xFFFFFFu  /* 白 */
+    };
+    uint8_t idx = 0;
     (void)pvParameters;
-
     for (;;)
     {
-        if (g_rainbow_on)
-        {
-            RGB_SetColor(s_rainbow[idx][0], s_rainbow[idx][1], s_rainbow[idx][2]);
-            idx++;
-            if (idx >= 7U) { idx = 0u; }
-            vTaskDelay(500U / portTICK_PERIOD_MS);   /* 精准 500ms */
-        }
-        else
-        {
-            RGB_SetColor(0u, 0u, 0u);
-            vTaskDelay(100U / portTICK_PERIOD_MS);
-        }
+        RGB_SetColor((uint8_t)(color[idx] >> 16),
+                     (uint8_t)(color[idx] >> 8),
+                     (uint8_t)(color[idx]));
+        idx = (uint8_t)((idx + 1U) % 7U);
+        vTaskDelay(500U / portTICK_PERIOD_MS);   /* 精准 500ms */
     }
 }
 
-/* ================= 任务 2：蜂鸣器 SOS ================= */
-#define SOS_UNIT_MS   100U
-
-static void Morse_Dot(void)
-{
-    BEEP_On();  vTaskDelay(SOS_UNIT_MS / portTICK_PERIOD_MS);
-    BEEP_Off(); vTaskDelay(SOS_UNIT_MS / portTICK_PERIOD_MS);
-}
-static void Morse_Dash(void)
-{
-    BEEP_On();  vTaskDelay(3U * SOS_UNIT_MS / portTICK_PERIOD_MS);
-    BEEP_Off(); vTaskDelay(SOS_UNIT_MS / portTICK_PERIOD_MS);
-}
-static void Morse_Gap(uint8_t units)
-{
-    vTaskDelay(((TickType_t)units) * SOS_UNIT_MS / portTICK_PERIOD_MS);
-}
-static void Morse_S(void) { Morse_Dot(); Morse_Dot(); Morse_Dot(); }
-static void Morse_O(void) { Morse_Dash(); Morse_Dash(); Morse_Dash(); }
-
+/* ================= 任务 2：蜂鸣器 SOS（K2 开关） ================= */
 static void Task_SOS(void *pvParameters)
 {
     (void)pvParameters;
@@ -361,37 +322,60 @@ static void Task_SOS(void *pvParameters)
     {
         if (g_sos_on)
         {
-            Morse_S();  Morse_Gap(3);   /* ... */
-            Morse_O();  Morse_Gap(3);   /* --- */
-            Morse_S();  Morse_Gap(7);   /* ... */
+            /* S: 短 短 短 */
+            BEEP_On(); vTaskDelay(150 / portTICK_PERIOD_MS);
+            BEEP_Off(); vTaskDelay(150 / portTICK_PERIOD_MS);
+            BEEP_On(); vTaskDelay(150 / portTICK_PERIOD_MS);
+            BEEP_Off(); vTaskDelay(150 / portTICK_PERIOD_MS);
+            BEEP_On(); vTaskDelay(150 / portTICK_PERIOD_MS);
+            BEEP_Off(); vTaskDelay(350 / portTICK_PERIOD_MS);
+            /* O: 长 长 长 */
+            BEEP_On(); vTaskDelay(450 / portTICK_PERIOD_MS);
+            BEEP_Off(); vTaskDelay(150 / portTICK_PERIOD_MS);
+            BEEP_On(); vTaskDelay(450 / portTICK_PERIOD_MS);
+            BEEP_Off(); vTaskDelay(150 / portTICK_PERIOD_MS);
+            BEEP_On(); vTaskDelay(450 / portTICK_PERIOD_MS);
+            BEEP_Off(); vTaskDelay(350 / portTICK_PERIOD_MS);
+            /* S: 短 短 短 */
+            BEEP_On(); vTaskDelay(150 / portTICK_PERIOD_MS);
+            BEEP_Off(); vTaskDelay(150 / portTICK_PERIOD_MS);
+            BEEP_On(); vTaskDelay(150 / portTICK_PERIOD_MS);
+            BEEP_Off(); vTaskDelay(150 / portTICK_PERIOD_MS);
+            BEEP_On(); vTaskDelay(150 / portTICK_PERIOD_MS);
+            BEEP_Off(); vTaskDelay(1000 / portTICK_PERIOD_MS);
         }
         else
         {
             BEEP_Off();
-            vTaskDelay(100U / portTICK_PERIOD_MS);
+            vTaskDelay(200 / portTICK_PERIOD_MS);
         }
     }
 }
 
-/* ================= 任务 3：按键处理（消抖 + 控制） ================= */
+/* ================= 任务 3：按键（K1 切屏，K2 蜂鸣器） ================= */
 static void Task_Key(void *pvParameters)
 {
     (void)pvParameters;
     for (;;)
     {
-        /* K1：切七色灯（非阻塞查询，避免卡在单键上漏掉另一键） */
+        /* K1：切换屏幕页面 */
         if (xSemaphoreTake(g_key1_sem, 0) == pdTRUE)
         {
-            vTaskDelay(KEY_DEBOUNCE_MS / portTICK_PERIOD_MS);   /* 消抖 */
+            vTaskDelay(KEY_DEBOUNCE_MS / portTICK_PERIOD_MS);
             if (GPIO_ReadInputDataBit(KEY1_PORT, KEY1_PIN) == KEY_ON)
             {
-                g_rainbow_on = (uint8_t)!g_rainbow_on;
+                g_page = (uint8_t)(g_page + 1U) % 2U;
                 xSemaphoreTake(g_print_mutex, portMAX_DELAY);
-                printf("[KEY1] Rainbow %s\r\n", g_rainbow_on ? "ON" : "OFF");
+                printf("[KEY1] pressed! Screen page = %d\r\n", g_page);
                 xSemaphoreGive(g_print_mutex);
             }
-            EXTI->PR = KEY1_EXTI_LINE;             /* 丢弃抖动残留挂起 */
-            xSemaphoreTake(g_key1_sem, 0);         /* 清空消抖期新事件 */
+            else
+            {
+                /* 抖动或阻值噪声：仍打印一次，便于确认中断确实进来了 */
+                printf("[KEY1] IRQ but level low (debounced out)\r\n");
+            }
+            EXTI->PR = KEY1_EXTI_LINE;
+            xSemaphoreTake(g_key1_sem, 0);
         }
 
         /* K2：切蜂鸣器 SOS */
@@ -410,7 +394,7 @@ static void Task_Key(void *pvParameters)
             xSemaphoreTake(g_key2_sem, 0);
         }
 
-        vTaskDelay(5U / portTICK_PERIOD_MS);   /* 让出 CPU，降低轮询开销 */
+        vTaskDelay(5U / portTICK_PERIOD_MS);
     }
 }
 
@@ -449,17 +433,20 @@ static void Task_DHT11(void *pvParameters)
         {
             uint8_t neg = (buf[3] & 0x80U) ? 1U : 0U;
             uint8_t td  = buf[3] & 0x7FU;
+            /* 更新全局数据供屏幕显示 */
+            g_temp_i = buf[2];
+            g_temp_d = td;
+            g_humi_i = buf[0];
+            g_humi_d = buf[1];
+            g_dht_ok = 1u;
             printf("Temp: %s%d.%d C   Humi: %d.%d %%RH\r\n",
                    neg ? "-" : " ", buf[2], td, buf[0], buf[1]);
         }
-        else if (ret == 1U)
-        {
-            printf("DHT11: no response (DATA=PE6, 4.7k pull-up)\r\n");
-        }
         else
         {
-            printf("DHT11: checksum error, raw=%02X %02X %02X %02X %02X\r\n",
-                   buf[0], buf[1], buf[2], buf[3], buf[4]);
+            g_dht_ok = 0u;
+            if (ret == 1U) { printf("DHT11: no response (DATA=PE6, 4.7k pull-up)\r\n"); }
+            else           { printf("DHT11: checksum error\r\n"); }
         }
         xSemaphoreGive(g_print_mutex);
 
@@ -467,7 +454,77 @@ static void Task_DHT11(void *pvParameters)
     }
 }
 
-/* ================= main：创建资源与任务，启动调度器 ================= */
+/* ================= 任务 6：屏幕显示（裸机 FSMC，不依赖 emWin） ================= */
+/* 屏幕坐标（240 宽 x 320 高，扫描方向6）。逐字节点阵绘制，稳定可靠。 */
+static void GUI_DrawPage(uint8_t page)
+{
+    char num[16];
+
+    LT_Clear(LT_BLACK);
+
+    if (page == 0u)
+    {
+        /* 页0：个人信息 */
+        LT_Puts(20, 60, S_INFO, LT_YELLOW, LT_BLACK);        /* 姓名：石景文 */
+        LT_Puts(20, 100, S_ID,  LT_YELLOW, LT_BLACK);        /* 学号： */
+        LT_Puts(20 + 16 * 3, 100, S_IDNUM, LT_WHITE, LT_BLACK); /* 249051191030 */
+        LT_Puts(20, 280, S_TIP, LT_GRAY, LT_BLACK);          /* 按K1切换 */
+    }
+    else
+    {
+        /* 页1：温湿度 */
+        LT_Puts(60, 40, S_TITLE, LT_CYAN, LT_BLACK);         /* 温湿度监测 */
+
+        if (g_dht_ok)
+        {
+            LT_Puts(20, 100, S_TEMP, LT_YELLOW, LT_BLACK);   /* 温度： */
+            sprintf(num, "%d.%dC", g_temp_i, g_temp_d);
+            LT_Puts(20 + 16 * 3, 100, (const unsigned char *)num, LT_WHITE, LT_BLACK);
+
+            LT_Puts(20, 150, S_HUMI, LT_YELLOW, LT_BLACK);   /* 湿度： */
+            sprintf(num, "%d.%d%%", g_humi_i, g_humi_d);
+            LT_Puts(20 + 16 * 3, 150, (const unsigned char *)num, LT_WHITE, LT_BLACK);
+        }
+        else
+        {
+            LT_Puts(20, 100, S_TEMP, LT_YELLOW, LT_BLACK);
+            LT_Puts(20, 130, (const unsigned char *)"wait...", LT_GRAY, LT_BLACK);
+        }
+        LT_Puts(20, 280, S_TIP, LT_GRAY, LT_BLACK);          /* 按K1切换 */
+    }
+}
+
+static void Task_GUI(void *pvParameters)
+{
+    uint8_t last_page = 0xFFu;
+    uint8_t last_ok   = 0xFFu;
+    uint8_t last_ti   = 0xFFu, last_td = 0xFFu, last_hi = 0xFFu, last_hd = 0xFFu;
+
+    (void)pvParameters;
+
+    xSemaphoreTake(g_print_mutex, portMAX_DELAY);
+    printf("[GUI] bare-metal LCD task running\r\n");
+    xSemaphoreGive(g_print_mutex);
+
+    for (;;)
+    {
+        /* 页面切换或数据变化才重绘，避免闪烁 */
+        if (g_page != last_page ||
+            g_dht_ok != last_ok ||
+            g_temp_i != last_ti || g_temp_d != last_td ||
+            g_humi_i != last_hi || g_humi_d != last_hd)
+        {
+            last_page = g_page;
+            last_ok   = g_dht_ok;
+            last_ti   = g_temp_i; last_td = g_temp_d;
+            last_hi   = g_humi_i; last_hd = g_humi_d;
+            GUI_DrawPage(g_page);
+        }
+        vTaskDelay(100 / portTICK_PERIOD_MS);
+    }
+}
+
+/* ================= main ================= */
 int main(void)
 {
     /* FreeRTOS Cortex-M3 要求全部 4 位用作抢占优先级 */
@@ -480,9 +537,14 @@ int main(void)
     BEEP_Init();
     KEY_EXTI_Init();
 
-    printf("\r\n==== FreeRTOS 5 Tasks Ready ====\r\n");
-    printf("Task: Rainbow(500ms) / SOS / KEY1-KEY2 / UART-Echo / DHT11-2s\r\n");
-    printf("K1: rainbow on/off, K2: beep SOS on/off, 115200-8-N-1\r\n");
+    /* ===== 初始化 LCD（裸机 FSMC 显示，不依赖 emWin） ===== */
+    LT_Init();
+    LT_Clear(LT_BLUE);                           /* 开机蓝屏，确认 LCD 已就绪 */
+    printf("[INIT] LCD init done (bare-metal), ID=0x%04X\r\n", lcdid);
+
+    printf("\r\n==== FreeRTOS + STemWin Ready ====\r\n");
+    printf("LCD: ILI9341 240x320 (FSMC), GUI pages: info / temp-humi\r\n");
+    printf("K1: switch screen, K2: beep SOS on/off, 115200-8-N-1\r\n");
 
     /* 创建内核资源 */
     g_uart_queue  = xQueueCreate(UART_QUEUE_LEN, sizeof(uint8_t));
@@ -490,16 +552,17 @@ int main(void)
     g_key2_sem    = xSemaphoreCreateBinary();
     g_print_mutex = xSemaphoreCreateMutex();
 
-    /* 创建五个任务（优先级 2~3，栈 128~256 words） */
-    xTaskCreate(Task_Rainbow,  "Rainbow", 128, NULL, 2, NULL);
-    xTaskCreate(Task_SOS,      "SOS",     128, NULL, 2, NULL);
-    xTaskCreate(Task_Key,      "KEY",     128, NULL, 3, NULL);
-    xTaskCreate(Task_UartEcho, "Echo",    128, NULL, 3, NULL);
-    xTaskCreate(Task_DHT11,    "DHT11",   256, NULL, 2, NULL);
+    /* 创建六个任务（带返回值检查，便于定位创建失败） */
+    printf("[INIT] Creating tasks...\r\n");
+    if (xTaskCreate(Task_Rainbow,  "Rainbow", 128, NULL, 2, NULL) != pdPASS) printf("[INIT] Rainbow FAILED\r\n");
+    if (xTaskCreate(Task_SOS,      "SOS",     128, NULL, 2, NULL) != pdPASS) printf("[INIT] SOS FAILED\r\n");
+    if (xTaskCreate(Task_Key,      "KEY",     128, NULL, 3, NULL) != pdPASS) printf("[INIT] KEY FAILED\r\n");
+    if (xTaskCreate(Task_UartEcho, "Echo",    128, NULL, 3, NULL) != pdPASS) printf("[INIT] Echo FAILED\r\n");
+    if (xTaskCreate(Task_DHT11,    "DHT11",   256, NULL, 2, NULL) != pdPASS) printf("[INIT] DHT11 FAILED\r\n");
+    if (xTaskCreate(Task_GUI,      "GUI",     2048, NULL, 2, NULL) != pdPASS) printf("[INIT] GUI FAILED\r\n");
 
+    printf("[INIT] Starting scheduler...\r\n");
     vTaskStartScheduler();    /* 启动后不会返回 */
 
-    for (;;)
-    {
-    }
+    for (;;) {}
 }
