@@ -57,19 +57,21 @@ static const unsigned char S_IDNUM[]  = "249051191030";
 static const unsigned char S_TEMP[]   = "\xCE\xC2\xB6\xC8\xA3\xBA";                         /* 温度： */
 static const unsigned char S_HUMI[]   = "\xCA\xAA\xB6\xC8\xA3\xBA";                         /* 湿度： */
 static const unsigned char S_TITLE[]  = "\xCE\xC2\xCA\xAA\xB6\xC8\xBC\xE0\xB2\xE2";         /* 温湿度监测 */
-static const unsigned char S_TIP[]    = "\xB0\xB4\x4B\x31\xC7\xD0\xBB\xBB";                 /* 按K1切换 */
 static const unsigned char S_STEPS[]  = "\xB2\xBD\xCA\xFD";                                 /* 步数 */
 static const unsigned char S_STEP_T[] = "\xD2\xCB\xB6\xAF\xBC\xC6\xB2\xBD";                 /* 晃动计步 */
 static const unsigned char S_BACK[]   = "\xB7\xB5\xBB\xD8";                                 /* 返回 */
 static const unsigned char S_TIMES[]  = "\xB4\xCE";                                         /* 次 */
+static const unsigned char S_BAND[]   = "\xD4\xCB\xB6\xAF\xCA\xD6\xBB\xB7";                 /* 运动手环 */
+static const unsigned char S_TEMP_T[] = "\xCE\xC2\xCA\xAA\xB6\xC8";                         /* 温湿度 */
+static const unsigned char S_TIP2[]   = "\xB0\xB4\x4B\x31\xC7\xD0\xBB\xBB\x20\x4B\x32\xB7\xE4\xC3\xF9\xC6\xF7"; /* 按K1切换 K2蜂鸣器 */
+static const unsigned char S_LIYA[]   = "\xC0\xF2\xD1\xC5\x20\x53\x54\x45\x50";             /* 莉雅 STEP */
 
 /* ---------- 屏幕按钮区域（240x320，扫描方向6）----------
-   按钮1「步数」：位于顶部右侧，点击切到步数页
-   按钮2「返回」：步数页顶部右侧，点击返回个人信息页 */
-#define BTN_X      160u
-#define BTN_Y      20u
-#define BTN_W       70u
-#define BTN_H       34u
+   顶部标题栏右侧「步数/返回」按钮，点击切页 */
+#define BTN_X      168u
+#define BTN_Y       5u
+#define BTN_W       64u
+#define BTN_H       24u
 #define IN_BTN(x,y) (((x) >= BTN_X) && ((x) <= (BTN_X + BTN_W)) && \
                      ((y) >= BTN_Y) && ((y) <= (BTN_Y + BTN_H)))
 
@@ -484,71 +486,126 @@ static void Task_DHT11(void *pvParameters)
 
 /* ================= 任务 6：屏幕显示（裸机 FSMC，不依赖 emWin） ================= */
 /* 屏幕坐标（240 宽 x 320 高，扫描方向6）。逐字节点阵绘制，稳定可靠。 */
-/* 画一个圆角矩形按钮 + 居中文字 */
+/* ---------- 统一界面框架：鎏金标题栏 + 页码点 + 底部导航 ---------- */
+static void Draw_Header(uint8_t page)
+{
+    const unsigned char *title;
+    uint8_t i;
+
+    LT_FillRect(0, 0, 240u, 34u, LT_FOREST);
+    LT_FillRect(0, 34u, 240u, 2u, LT_GOLD);
+
+    if (page == 0u)      { title = S_BAND; }
+    else if (page == 1u) { title = S_TEMP_T; }
+    else                 { title = S_STEPS; }
+    LT_Puts(10u, 9u, title, LT_LGOLD, LT_FOREST);
+
+    /* 三页指示点：当前页亮金，其余暗灰 */
+    for (i = 0u; i < 3u; i++)
+    {
+        LT_FillRect((uint16_t)(90u + i * 10u), 15u, 5u, 5u,
+                    (i == page) ? LT_LGOLD : LT_GRAY);
+    }
+}
+
+static void Draw_Footer(void)
+{
+    LT_FillRect(0, 293u, 240u, 2u, LT_GOLD);
+    LT_FillRect(0, 295u, 240u, 25u, LT_FOREST);
+    LT_Puts(8u, 301u, S_TIP2, LT_SILVER, LT_FOREST);
+}
+
+/* 鎏金圆角按钮：步数页显示「返回」，其余页显示「步数」 */
 static void Draw_Button(uint8_t page_for_btn)
 {
     const unsigned char *label = (page_for_btn == 2u) ? S_BACK : S_STEPS;
 
-    LT_FillRect(BTN_X, BTN_Y, BTN_W, BTN_H, LT_BLUE);          /* 按钮底色 */
-    LT_FillRect(BTN_X, BTN_Y, BTN_W, 2u, LT_CYAN);             /* 高亮边 */
-    LT_FillRect(BTN_X, BTN_Y + BTN_H - 2u, BTN_W, 2u, LT_CYAN);
-    LT_Puts((uint16_t)(BTN_X + 8u), (uint16_t)(BTN_Y + 9u), label, LT_WHITE, LT_BLUE);
+    LT_FillRoundRect(BTN_X, BTN_Y, BTN_W, BTN_H, 5u, LT_GOLD);
+    LT_FillRoundRect((uint16_t)(BTN_X + 1u), (uint16_t)(BTN_Y + 1u),
+                     (uint16_t)(BTN_W - 2u), (uint16_t)(BTN_H - 2u), 4u, LT_FOREST);
+    LT_Puts((uint16_t)(BTN_X + 16u), (uint16_t)(BTN_Y + 4u), label, LT_LGOLD, LT_FOREST);
+}
+
+/* ---------- 页0：运动手环主页（莉雅主视觉 + 个人信息卡） ---------- */
+static void Draw_PageInfo(void)
+{
+    LT_DrawLiya(40u, 50u, 160u, 110u);
+    LT_Puts(84u, 165u, S_LIYA, LT_OLIVE, LT_DARK);           /* 莉雅 STEP */
+
+    /* 鎏金描边的个人信息卡 */
+    LT_FillRoundRect(16u, 186u, 208u, 96u, 8u, LT_GOLD);
+    LT_FillRoundRect(18u, 188u, 204u, 92u, 7u, LT_PANEL);
+    LT_Puts(30u, 200u, S_INFO, LT_LGOLD, LT_PANEL);          /* 姓名：石景文 */
+    LT_Puts(30u, 234u, S_ID,  LT_LGOLD, LT_PANEL);           /* 学号： */
+    LT_Puts(78u, 234u, S_IDNUM, LT_WHITE, LT_PANEL);         /* 249051191030 */
+}
+
+/* ---------- 页1：温湿度（莉雅小像 + 两张数据卡） ---------- */
+static void Draw_PageEnv(char *num)
+{
+    LT_DrawLiya(12u, 50u, 80u, 55u);
+    LT_Puts(100u, 60u, S_TITLE, LT_LGOLD, LT_DARK);          /* 温湿度监测 */
+
+    /* 温度卡 */
+    LT_FillRoundRect(16u, 118u, 208u, 74u, 8u, LT_GOLD);
+    LT_FillRoundRect(18u, 120u, 204u, 70u, 7u, LT_PANEL);
+    LT_Puts(30u, 128u, S_TEMP, LT_LGOLD, LT_PANEL);          /* 温度： */
+    if (g_dht_ok)
+    {
+        sprintf(num, "%d.%dC", g_temp_i, g_temp_d);
+        LT_PutsBig(30u, 150u, (const unsigned char *)num, 2u, LT_WHITE, LT_PANEL);
+    }
+    else
+    {
+        LT_Puts(30u, 150u, (const unsigned char *)"wait...", LT_GRAY, LT_PANEL);
+    }
+
+    /* 湿度卡 */
+    LT_FillRoundRect(16u, 200u, 208u, 74u, 8u, LT_GOLD);
+    LT_FillRoundRect(18u, 202u, 204u, 70u, 7u, LT_PANEL);
+    LT_Puts(30u, 210u, S_HUMI, LT_LGOLD, LT_PANEL);          /* 湿度： */
+    if (g_dht_ok)
+    {
+        sprintf(num, "%d.%d%%", g_humi_i, g_humi_d);
+        LT_PutsBig(30u, 232u, (const unsigned char *)num, 2u, LT_CYAN, LT_PANEL);
+    }
+}
+
+/* ---------- 页2：计步（莉雅小像 + 大号步数） ---------- */
+static void Draw_PageStep(char *num)
+{
+    int w;
+
+    LT_DrawLiya(12u, 50u, 80u, 55u);
+    LT_Puts(100u, 60u, S_STEP_T, LT_LGOLD, LT_DARK);         /* 晃动计步 */
+
+    LT_FillRoundRect(16u, 118u, 208u, 158u, 8u, LT_GOLD);
+    LT_FillRoundRect(18u, 120u, 204u, 154u, 7u, LT_PANEL);
+    LT_Puts(30u, 130u, S_STEPS, LT_LGOLD, LT_PANEL);         /* 步数 */
+
+    sprintf(num, "%lu", (unsigned long)g_steps);
+    w = LT_PutsBig(30u, 160u, (const unsigned char *)num, 3u, LT_LGOLD, LT_PANEL);
+    LT_Puts((uint16_t)(30u + w + 4u), 176u, S_TIMES, LT_SILVER, LT_PANEL);  /* 次 */
+
+    if (!g_mpu_ok)
+    {
+        LT_Puts(30u, 236u, (const unsigned char *)"MPU6050 ?", LT_RED, LT_PANEL);
+    }
 }
 
 static void GUI_DrawPage(uint8_t page)
 {
     char num[16];
 
-    LT_Clear(LT_BLACK);
+    LT_Clear(LT_DARK);
+    Draw_Header(page);
 
-    if (page == 0u)
-    {
-        /* 页0：个人信息 */
-        LT_Puts(20, 60, S_INFO, LT_YELLOW, LT_BLACK);        /* 姓名：石景文 */
-        LT_Puts(20, 100, S_ID,  LT_YELLOW, LT_BLACK);        /* 学号： */
-        LT_Puts(20 + 16 * 3, 100, S_IDNUM, LT_WHITE, LT_BLACK); /* 249051191030 */
-        LT_Puts(20, 280, S_TIP, LT_GRAY, LT_BLACK);          /* 按K1切换 */
-        Draw_Button(0u);
-    }
-    else if (page == 1u)
-    {
-        /* 页1：温湿度 */
-        LT_Puts(20, 40, S_TITLE, LT_CYAN, LT_BLACK);         /* 温湿度监测 */
+    if (page == 0u)      { Draw_PageInfo(); }
+    else if (page == 1u) { Draw_PageEnv(num); }
+    else                 { Draw_PageStep(num); }
 
-        if (g_dht_ok)
-        {
-            LT_Puts(20, 100, S_TEMP, LT_YELLOW, LT_BLACK);   /* 温度： */
-            sprintf(num, "%d.%dC", g_temp_i, g_temp_d);
-            LT_Puts(20 + 16 * 3, 100, (const unsigned char *)num, LT_WHITE, LT_BLACK);
-
-            LT_Puts(20, 150, S_HUMI, LT_YELLOW, LT_BLACK);   /* 湿度： */
-            sprintf(num, "%d.%d%%", g_humi_i, g_humi_d);
-            LT_Puts(20 + 16 * 3, 150, (const unsigned char *)num, LT_WHITE, LT_BLACK);
-        }
-        else
-        {
-            LT_Puts(20, 100, S_TEMP, LT_YELLOW, LT_BLACK);
-            LT_Puts(20, 130, (const unsigned char *)"wait...", LT_GRAY, LT_BLACK);
-        }
-        LT_Puts(20, 280, S_TIP, LT_GRAY, LT_BLACK);          /* 按K1切换 */
-        Draw_Button(1u);
-    }
-    else
-    {
-        /* 页2：计步 —— 大字号显示步数 */
-        LT_Puts(50, 40, S_STEP_T, LT_CYAN, LT_BLACK);        /* 晃动计步 */
-        LT_Puts(20, 100, S_STEPS, LT_YELLOW, LT_BLACK);      /* 步数： */
-        sprintf(num, "%lu", (unsigned long)g_steps);
-        LT_Puts(20 + 16 * 3, 100, (const unsigned char *)num, LT_WHITE, LT_BLACK);
-        LT_Puts((uint16_t)(20 + 16 * 3), 140, S_TIMES, LT_GRAY, LT_BLACK);  /* 次 */
-
-        if (!g_mpu_ok)
-        {
-            LT_Puts(20, 200, (const unsigned char *)"MPU6050 ?", LT_RED, LT_BLACK);
-        }
-        LT_Puts(20, 280, S_TIP, LT_GRAY, LT_BLACK);
-        Draw_Button(2u);                                     /* 返回按钮 */
-    }
+    Draw_Footer();
+    Draw_Button(page);
 }
 
 static void Task_GUI(void *pvParameters)
@@ -595,13 +652,14 @@ static void Task_GUI(void *pvParameters)
 static void Touch_DrawCross(uint16_t x, uint16_t y)
 {
     char msg[32];
-    LT_Clear(LT_BLACK);
-    /* 横竖各画一条 21 像素的十字线 */
-    LT_FillRect((uint16_t)(x - 10u), y, 21u, 1u, LT_RED);
-    LT_FillRect(x, (uint16_t)(y - 10u), 1u, 21u, LT_RED);
+    LT_Clear(LT_FOREST);
+    LT_FillRect(0, 34u, 240u, 2u, LT_GOLD);
+    /* 横竖各画一条 21 像素的十字线（鎏金） */
+    LT_FillRect((uint16_t)(x - 10u), y, 21u, 1u, LT_LGOLD);
+    LT_FillRect(x, (uint16_t)(y - 10u), 1u, 21u, LT_LGOLD);
     /* 顶部提示 */
     sprintf(msg, "Tap the cross to calibrate");
-    LT_Puts(10, 10, (const unsigned char *)msg, LT_GREEN, LT_BLACK);
+    LT_Puts(10, 10, (const unsigned char *)msg, LT_OLIVE, LT_FOREST);
 }
 
 /* ================= 任务 7：触摸屏 ================= */
@@ -720,7 +778,9 @@ int main(void)
 
     /* ===== 初始化 LCD（裸机 FSMC 显示，不依赖 emWin） ===== */
     LT_Init();
-    LT_Clear(LT_BLUE);                           /* 开机蓝屏，确认 LCD 已就绪 */
+    LT_Clear(LT_FOREST);                         /* 开机主题 splash，确认 LCD 已就绪 */
+    LT_DrawLiya(40u, 60u, 160u, 110u);
+    LT_Puts(48u, 190u, S_BAND, LT_LGOLD, LT_FOREST);
     printf("[INIT] LCD init done (bare-metal), ID=0x%04X\r\n", lcdid);
 
     printf("\r\n==== FreeRTOS + STemWin + TOUCH + IMU Ready ====\r\n");
