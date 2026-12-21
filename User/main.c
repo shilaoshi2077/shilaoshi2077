@@ -29,6 +29,7 @@
 #include "bsp_beep.h"
 #include "lcd_text.h"
 #include "xpt2046.h"
+#include "mpu6050.h"
 #include "./lcd/bsp_ili9341_lcd_emwin.h"
 
 /* ---------- DHT11 引脚：DATA -> PE6 ---------- */
@@ -57,6 +58,20 @@ static const unsigned char S_TEMP[]   = "\xCE\xC2\xB6\xC8\xA3\xBA";             
 static const unsigned char S_HUMI[]   = "\xCA\xAA\xB6\xC8\xA3\xBA";                         /* 湿度： */
 static const unsigned char S_TITLE[]  = "\xCE\xC2\xCA\xAA\xB6\xC8\xBC\xE0\xB2\xE2";         /* 温湿度监测 */
 static const unsigned char S_TIP[]    = "\xB0\xB4\x4B\x31\xC7\xD0\xBB\xBB";                 /* 按K1切换 */
+static const unsigned char S_STEPS[]  = "\xB2\xBD\xCA\xFD";                                 /* 步数 */
+static const unsigned char S_STEP_T[] = "\xD2\xCB\xB6\xAF\xBC\xC6\xB2\xBD";                 /* 晃动计步 */
+static const unsigned char S_BACK[]   = "\xB7\xB5\xBB\xD8";                                 /* 返回 */
+static const unsigned char S_TIMES[]  = "\xB4\xCE";                                         /* 次 */
+
+/* ---------- 屏幕按钮区域（240x320，扫描方向6）----------
+   按钮1「步数」：位于顶部右侧，点击切到步数页
+   按钮2「返回」：步数页顶部右侧，点击返回个人信息页 */
+#define BTN_X      160u
+#define BTN_Y      20u
+#define BTN_W       70u
+#define BTN_H       34u
+#define IN_BTN(x,y) (((x) >= BTN_X) && ((x) <= (BTN_X + BTN_W)) && \
+                     ((y) >= BTN_Y) && ((y) <= (BTN_Y + BTN_H)))
 
 /* ---------- 全局句柄/状态 ---------- */
 static QueueHandle_t      g_uart_queue;
@@ -64,8 +79,10 @@ static SemaphoreHandle_t  g_key1_sem;
 static SemaphoreHandle_t  g_key2_sem;
 static SemaphoreHandle_t  g_print_mutex;
 
-static volatile uint8_t   g_page      = 0u; /* 屏幕页面：0=个人信息 1=温湿度 */
+static volatile uint8_t   g_page      = 0u; /* 屏幕页面：0=个人信息 1=温湿度 2=步数 */
 static volatile uint8_t   g_sos_on    = 0u; /* SOS 蜂鸣器开关，K2 翻转 */
+static volatile uint32_t  g_steps     = 0u; /* 计步数（MPU6050） */
+static volatile uint8_t   g_mpu_ok    = 0u; /* MPU6050 是否检测成功 */
 
 /* 触摸/校准控制 */
 static volatile uint8_t   g_calib_req   = 0u; /* 串口收到 'c' 置 1，请求校准 */
@@ -369,7 +386,7 @@ static void Task_Key(void *pvParameters)
             vTaskDelay(KEY_DEBOUNCE_MS / portTICK_PERIOD_MS);
             if (GPIO_ReadInputDataBit(KEY1_PORT, KEY1_PIN) == KEY_ON)
             {
-                g_page = (uint8_t)(g_page + 1U) % 2U;
+                g_page = (uint8_t)(g_page + 1U) % 3U;
                 xSemaphoreTake(g_print_mutex, portMAX_DELAY);
                 printf("[KEY1] pressed! Screen page = %d\r\n", g_page);
                 xSemaphoreGive(g_print_mutex);
@@ -467,6 +484,17 @@ static void Task_DHT11(void *pvParameters)
 
 /* ================= 任务 6：屏幕显示（裸机 FSMC，不依赖 emWin） ================= */
 /* 屏幕坐标（240 宽 x 320 高，扫描方向6）。逐字节点阵绘制，稳定可靠。 */
+/* 画一个圆角矩形按钮 + 居中文字 */
+static void Draw_Button(uint8_t page_for_btn)
+{
+    const unsigned char *label = (page_for_btn == 2u) ? S_BACK : S_STEPS;
+
+    LT_FillRect(BTN_X, BTN_Y, BTN_W, BTN_H, LT_BLUE);          /* 按钮底色 */
+    LT_FillRect(BTN_X, BTN_Y, BTN_W, 2u, LT_CYAN);             /* 高亮边 */
+    LT_FillRect(BTN_X, BTN_Y + BTN_H - 2u, BTN_W, 2u, LT_CYAN);
+    LT_Puts((uint16_t)(BTN_X + 8u), (uint16_t)(BTN_Y + 9u), label, LT_WHITE, LT_BLUE);
+}
+
 static void GUI_DrawPage(uint8_t page)
 {
     char num[16];
@@ -480,11 +508,12 @@ static void GUI_DrawPage(uint8_t page)
         LT_Puts(20, 100, S_ID,  LT_YELLOW, LT_BLACK);        /* 学号： */
         LT_Puts(20 + 16 * 3, 100, S_IDNUM, LT_WHITE, LT_BLACK); /* 249051191030 */
         LT_Puts(20, 280, S_TIP, LT_GRAY, LT_BLACK);          /* 按K1切换 */
+        Draw_Button(0u);
     }
-    else
+    else if (page == 1u)
     {
         /* 页1：温湿度 */
-        LT_Puts(60, 40, S_TITLE, LT_CYAN, LT_BLACK);         /* 温湿度监测 */
+        LT_Puts(20, 40, S_TITLE, LT_CYAN, LT_BLACK);         /* 温湿度监测 */
 
         if (g_dht_ok)
         {
@@ -502,14 +531,32 @@ static void GUI_DrawPage(uint8_t page)
             LT_Puts(20, 130, (const unsigned char *)"wait...", LT_GRAY, LT_BLACK);
         }
         LT_Puts(20, 280, S_TIP, LT_GRAY, LT_BLACK);          /* 按K1切换 */
+        Draw_Button(1u);
+    }
+    else
+    {
+        /* 页2：计步 —— 大字号显示步数 */
+        LT_Puts(50, 40, S_STEP_T, LT_CYAN, LT_BLACK);        /* 晃动计步 */
+        LT_Puts(20, 100, S_STEPS, LT_YELLOW, LT_BLACK);      /* 步数： */
+        sprintf(num, "%lu", (unsigned long)g_steps);
+        LT_Puts(20 + 16 * 3, 100, (const unsigned char *)num, LT_WHITE, LT_BLACK);
+        LT_Puts((uint16_t)(20 + 16 * 3), 140, S_TIMES, LT_GRAY, LT_BLACK);  /* 次 */
+
+        if (!g_mpu_ok)
+        {
+            LT_Puts(20, 200, (const unsigned char *)"MPU6050 ?", LT_RED, LT_BLACK);
+        }
+        LT_Puts(20, 280, S_TIP, LT_GRAY, LT_BLACK);
+        Draw_Button(2u);                                     /* 返回按钮 */
     }
 }
 
 static void Task_GUI(void *pvParameters)
 {
-    uint8_t last_page = 0xFFu;
-    uint8_t last_ok   = 0xFFu;
-    uint8_t last_ti   = 0xFFu, last_td = 0xFFu, last_hi = 0xFFu, last_hd = 0xFFu;
+    uint8_t  last_page = 0xFFu;
+    uint8_t  last_ok   = 0xFFu;
+    uint8_t  last_ti   = 0xFFu, last_td = 0xFFu, last_hi = 0xFFu, last_hd = 0xFFu;
+    uint32_t last_steps = 0xFFFFFFFFu;
 
     (void)pvParameters;
 
@@ -530,12 +577,14 @@ static void Task_GUI(void *pvParameters)
         if (g_page != last_page ||
             g_dht_ok != last_ok ||
             g_temp_i != last_ti || g_temp_d != last_td ||
-            g_humi_i != last_hi || g_humi_d != last_hd)
+            g_humi_i != last_hi || g_humi_d != last_hd ||
+            g_steps != last_steps)
         {
-            last_page = g_page;
-            last_ok   = g_dht_ok;
-            last_ti   = g_temp_i; last_td = g_temp_d;
-            last_hi   = g_humi_i; last_hd = g_humi_d;
+            last_page  = g_page;
+            last_ok    = g_dht_ok;
+            last_ti    = g_temp_i; last_td = g_temp_d;
+            last_hi    = g_humi_i; last_hd = g_humi_d;
+            last_steps = g_steps;
             GUI_DrawPage(g_page);
         }
         vTaskDelay(100 / portTICK_PERIOD_MS);
@@ -590,10 +639,24 @@ static void Task_Touch(void *pvParameters)
                 xSemaphoreTake(g_print_mutex, portMAX_DELAY);
                 printf("[TOUCH] x=%d y=%d\r\n", tx, ty);
 
-                if (ty < 160u)
+                /* 优先判断屏幕按钮区域 */
+                if (IN_BTN(tx, ty))
                 {
-                    /* 上半屏：切换页面 */
-                    g_page = (uint8_t)(g_page + 1U) % 2U;
+                    if (g_page == 2u)
+                    {
+                        g_page = 0u;                        /* 步数页：返回个人信息页 */
+                        printf("[TOUCH] BACK button -> page 0\r\n");
+                    }
+                    else
+                    {
+                        g_page = 2u;                        /* 其他页：切到步数页 */
+                        printf("[TOUCH] STEPS button -> page 2\r\n");
+                    }
+                }
+                else if (ty < 160u)
+                {
+                    /* 上半屏：切换页面（3 页循环） */
+                    g_page = (uint8_t)(g_page + 1U) % 3U;
                     printf("[TOUCH] upper half -> page %d\r\n", g_page);
                 }
                 else
@@ -607,6 +670,37 @@ static void Task_Touch(void *pvParameters)
             }
         }
         vTaskDelay(5U / portTICK_PERIOD_MS);
+    }
+}
+
+/* ================= 任务 8：MPU6050 计步 ================= */
+/* 每 20ms 采样一次加速度，状态机保证"晃一下只加一步" */
+static void Task_Step(void *pvParameters)
+{
+    (void)pvParameters;
+
+    vTaskDelay(300U / portTICK_PERIOD_MS);   /* 等待 MPU 上电稳定 */
+
+    if (MPU6050_Init() != 0u)
+    {
+        g_mpu_ok = 1u;
+        printf("[STEP] MPU6050 detected (ID=0x%02X), ready.\r\n", MPU6050_WhoAmI());
+    }
+    else
+    {
+        printf("[STEP] MPU6050 NOT detected! Check PB6/SCL PB7/SDA wiring.\r\n");
+    }
+
+    for (;;)
+    {
+        if (g_mpu_ok && MPU6050_StepTick())
+        {
+            g_steps++;
+            xSemaphoreTake(g_print_mutex, portMAX_DELAY);
+            printf("[STEP] step count = %lu\r\n", (unsigned long)g_steps);
+            xSemaphoreGive(g_print_mutex);
+        }
+        vTaskDelay(20U / portTICK_PERIOD_MS);   /* 20ms 采样周期 */
     }
 }
 
@@ -629,10 +723,11 @@ int main(void)
     LT_Clear(LT_BLUE);                           /* 开机蓝屏，确认 LCD 已就绪 */
     printf("[INIT] LCD init done (bare-metal), ID=0x%04X\r\n", lcdid);
 
-    printf("\r\n==== FreeRTOS + STemWin + TOUCH Ready ====\r\n");
-    printf("LCD: ILI9341 240x320 (FSMC), GUI pages: info / temp-humi\r\n");
+    printf("\r\n==== FreeRTOS + STemWin + TOUCH + IMU Ready ====\r\n");
+    printf("LCD: ILI9341 240x320 (FSMC), pages: info / temp-humi / steps\r\n");
     printf("K1: switch page, K2: beep SOS, 115200-8-N-1\r\n");
-    printf("TOUCH: upper half = switch page, lower half = beep SOS\r\n");
+    printf("TOUCH: top button = STEPS/BACK, upper half = page, lower half = beep SOS\r\n");
+    printf("STEP: shake MPU6050 (PB6/PB7) once = +1 step\r\n");
     if (XPT2046_IsCalibrated() == 0u)
     {
         printf("[TOUCH] Using default parameters (ready to use).\r\n");
@@ -659,6 +754,7 @@ int main(void)
     if (xTaskCreate(Task_DHT11,    "DHT11",   256, NULL, 2, NULL) != pdPASS) printf("[INIT] DHT11 FAILED\r\n");
     if (xTaskCreate(Task_GUI,      "GUI",     2048, NULL, 2, NULL) != pdPASS) printf("[INIT] GUI FAILED\r\n");
     if (xTaskCreate(Task_Touch,    "TOUCH",  1024, NULL, 3, NULL) != pdPASS) printf("[INIT] TOUCH FAILED\r\n");
+    if (xTaskCreate(Task_Step,     "STEP",    256, NULL, 2, NULL) != pdPASS) printf("[INIT] STEP FAILED\r\n");
 
     printf("[INIT] Starting scheduler...\r\n");
     vTaskStartScheduler();    /* 启动后不会返回 */
