@@ -28,6 +28,7 @@
 #include "bsp_rgb.h"
 #include "bsp_beep.h"
 #include "lcd_text.h"
+#include "xpt2046.h"
 #include "./lcd/bsp_ili9341_lcd_emwin.h"
 
 /* ---------- DHT11 引脚：DATA -> PE6 ---------- */
@@ -65,6 +66,10 @@ static SemaphoreHandle_t  g_print_mutex;
 
 static volatile uint8_t   g_page      = 0u; /* 屏幕页面：0=个人信息 1=温湿度 */
 static volatile uint8_t   g_sos_on    = 0u; /* SOS 蜂鸣器开关，K2 翻转 */
+
+/* 触摸/校准控制 */
+static volatile uint8_t   g_calib_req   = 0u; /* 串口收到 'c' 置 1，请求校准 */
+static volatile uint8_t   g_calibrating = 0u; /* 校准中：GUI 暂停重绘，避免覆盖十字 */
 
 /* DHT11 最新数据：供 GUI 与串口共用 */
 static volatile uint8_t   g_temp_i = 0u, g_temp_d = 0u, g_humi_i = 0u, g_humi_d = 0u;
@@ -407,6 +412,12 @@ static void Task_UartEcho(void *pvParameters)
     {
         if (xQueueReceive(g_uart_queue, &ch, portMAX_DELAY) == pdTRUE)
         {
+            /* 'c'/'C' 作为触摸校准命令，不回显 */
+            if (ch == (uint8_t)'c' || ch == (uint8_t)'C')
+            {
+                g_calib_req = 1u;
+                continue;
+            }
             xSemaphoreTake(g_print_mutex, portMAX_DELAY);
             while (USART_GetFlagStatus(USART1, USART_FLAG_TXE) == RESET) {}
             USART_SendData(USART1, (uint16_t)ch);
@@ -508,6 +519,13 @@ static void Task_GUI(void *pvParameters)
 
     for (;;)
     {
+        /* 校准期间暂停重绘，避免覆盖屏幕上的校准十字 */
+        if (g_calibrating != 0u)
+        {
+            vTaskDelay(100 / portTICK_PERIOD_MS);
+            continue;
+        }
+
         /* 页面切换或数据变化才重绘，避免闪烁 */
         if (g_page != last_page ||
             g_dht_ok != last_ok ||
@@ -524,6 +542,74 @@ static void Task_GUI(void *pvParameters)
     }
 }
 
+/* ================= 触摸校准：画十字回调 ================= */
+static void Touch_DrawCross(uint16_t x, uint16_t y)
+{
+    char msg[32];
+    LT_Clear(LT_BLACK);
+    /* 横竖各画一条 21 像素的十字线 */
+    LT_FillRect((uint16_t)(x - 10u), y, 21u, 1u, LT_RED);
+    LT_FillRect(x, (uint16_t)(y - 10u), 1u, 21u, LT_RED);
+    /* 顶部提示 */
+    sprintf(msg, "Tap the cross to calibrate");
+    LT_Puts(10, 10, (const unsigned char *)msg, LT_GREEN, LT_BLACK);
+}
+
+/* ================= 任务 7：触摸屏 ================= */
+/* 点击屏幕上半部 = 切页；下半部 = 蜂鸣器 SOS；
+   与 K1/K2 按键功能共存。串口发 'c' 进入触摸校准。 */
+static void Task_Touch(void *pvParameters)
+{
+    uint16_t tx, ty;
+    (void)pvParameters;
+
+    vTaskDelay(500U / portTICK_PERIOD_MS);   /* 等待系统稳定 */
+
+    for (;;)
+    {
+        /* 处理校准请求 */
+        if (g_calib_req != 0u)
+        {
+            g_calib_req = 0u;
+            g_calibrating = 1u;              /* 暂停 GUI 重绘 */
+            vTaskDelay(300U / portTICK_PERIOD_MS);
+
+            XPT2046_RunCalibration(Touch_DrawCross);
+
+            g_calibrating = 0u;
+            LT_Clear(LT_BLACK);              /* 校准结束，恢复黑屏，GUI 会重绘 */
+            printf("[TOUCH] calibration done, back to normal.\r\n");
+            continue;
+        }
+
+        /* 触摸检测：只在按下瞬间处理一次 */
+        if (XPT2046_TouchDetect() == TOUCH_PRESSED)
+        {
+            if (XPT2046_GetPoint(&tx, &ty) != 0u)
+            {
+                xSemaphoreTake(g_print_mutex, portMAX_DELAY);
+                printf("[TOUCH] x=%d y=%d\r\n", tx, ty);
+
+                if (ty < 160u)
+                {
+                    /* 上半屏：切换页面 */
+                    g_page = (uint8_t)(g_page + 1U) % 2U;
+                    printf("[TOUCH] upper half -> page %d\r\n", g_page);
+                }
+                else
+                {
+                    /* 下半屏：蜂鸣器 SOS 开关 */
+                    g_sos_on = (uint8_t)!g_sos_on;
+                    if (!g_sos_on) { BEEP_Off(); }
+                    printf("[TOUCH] lower half -> BEEP SOS %s\r\n", g_sos_on ? "ON" : "OFF");
+                }
+                xSemaphoreGive(g_print_mutex);
+            }
+        }
+        vTaskDelay(5U / portTICK_PERIOD_MS);
+    }
+}
+
 /* ================= main ================= */
 int main(void)
 {
@@ -536,15 +622,27 @@ int main(void)
     RGB_Init();
     BEEP_Init();
     KEY_EXTI_Init();
+    XPT2046_Init();                              /* 触摸屏：PE4/PD13/PE0/PE2/PE3 */
 
     /* ===== 初始化 LCD（裸机 FSMC 显示，不依赖 emWin） ===== */
     LT_Init();
     LT_Clear(LT_BLUE);                           /* 开机蓝屏，确认 LCD 已就绪 */
     printf("[INIT] LCD init done (bare-metal), ID=0x%04X\r\n", lcdid);
 
-    printf("\r\n==== FreeRTOS + STemWin Ready ====\r\n");
+    printf("\r\n==== FreeRTOS + STemWin + TOUCH Ready ====\r\n");
     printf("LCD: ILI9341 240x320 (FSMC), GUI pages: info / temp-humi\r\n");
-    printf("K1: switch screen, K2: beep SOS on/off, 115200-8-N-1\r\n");
+    printf("K1: switch page, K2: beep SOS, 115200-8-N-1\r\n");
+    printf("TOUCH: upper half = switch page, lower half = beep SOS\r\n");
+    if (XPT2046_IsCalibrated() == 0u)
+    {
+        printf("[TOUCH] Using default parameters (ready to use).\r\n");
+    }
+    else
+    {
+        printf("[TOUCH] calibration loaded from Flash.\r\n");
+    }
+    printf("[TOUCH] Tap upper half = switch page, lower half = beep SOS.\r\n");
+    printf("[TOUCH] Send 'c' to recalibrate if touch is inaccurate.\r\n");
 
     /* 创建内核资源 */
     g_uart_queue  = xQueueCreate(UART_QUEUE_LEN, sizeof(uint8_t));
@@ -560,6 +658,7 @@ int main(void)
     if (xTaskCreate(Task_UartEcho, "Echo",    128, NULL, 3, NULL) != pdPASS) printf("[INIT] Echo FAILED\r\n");
     if (xTaskCreate(Task_DHT11,    "DHT11",   256, NULL, 2, NULL) != pdPASS) printf("[INIT] DHT11 FAILED\r\n");
     if (xTaskCreate(Task_GUI,      "GUI",     2048, NULL, 2, NULL) != pdPASS) printf("[INIT] GUI FAILED\r\n");
+    if (xTaskCreate(Task_Touch,    "TOUCH",  1024, NULL, 3, NULL) != pdPASS) printf("[INIT] TOUCH FAILED\r\n");
 
     printf("[INIT] Starting scheduler...\r\n");
     vTaskStartScheduler();    /* 启动后不会返回 */
